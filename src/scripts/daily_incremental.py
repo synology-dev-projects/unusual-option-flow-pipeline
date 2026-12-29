@@ -76,14 +76,24 @@ def run_daily_incremental() -> int:
                 all_raw_records.extend(recs)
                 
         if not all_raw_records:
-            logger.info("Zero new flow records detected beyond cutoff date. Pipeline finished cleanly.")
-            return 0
-            
-        df_clean = transform.transform_flow_records(all_raw_records)
-        logger.info(f"Successfully transformed {len(df_clean)} flow records.")
-        
-        rows_inserted = load.run(config, df_clean, write_mode="upsert")
-        logger.info(f"Daily incremental pipeline completed successfully. Rows upserted: {rows_inserted}")
+            logger.info("Zero new flow records detected beyond cutoff date.")
+        else:
+            df_clean = transform.transform_flow_records(all_raw_records)
+            logger.info(f"Successfully transformed {len(df_clean)} flow records.")
+            rows_inserted = load.run(config, df_clean, write_mode="upsert")
+            logger.info(f"Daily incremental pipeline completed successfully. Rows upserted: {rows_inserted}")
+
+        try:
+            raw_oi = extract.extract_oi_changes(config, session=session)
+            if raw_oi:
+                df_oi = transform.transform_oi_change_records(raw_oi)
+                oi_inserted = load.run_oi_changes(config, df_oi)
+                logger.info(f"OI changes sync completed successfully. Rows upserted: {oi_inserted}")
+            else:
+                logger.info("Zero Large OI Increase/Decrease records returned.")
+        except Exception as oi_ex:
+            logger.warning(f"Non-fatal error syncing Large OI Increase/Decrease tables: {oi_ex}")
+
         return 0
         
     except Exception as ex:
