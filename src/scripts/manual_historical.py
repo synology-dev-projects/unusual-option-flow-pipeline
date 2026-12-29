@@ -1,4 +1,5 @@
 import sys
+import time
 import logging
 import argparse
 import traceback
@@ -64,13 +65,57 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         choices=["upsert", "overwrite", "ignore"],
         help="Database write mode ('upsert', 'overwrite', or 'ignore', default: 'upsert')"
     )
+    parser.add_argument(
+        "--oi-only",
+        action="store_true",
+        help="Backfill only Large OI Increase/Decrease tables via default.aspx?Date=YYYY-MM-DD"
+    )
     return parser.parse_args(args)
+
+
+def backfill_oi_changes(
+    config: MainConfig,
+    session,
+    start_date: date,
+    end_date: Optional[date] = None,
+    sleep_seconds: float = 0.25,
+) -> int:
+    """
+    Iterates weekday dates from start_date through end_date (inclusive) and backfills
+    Large OI Increase/Decrease tables from TradingEdge default.aspx?Date=YYYY-MM-DD.
+    """
+    target_end = end_date or date.today()
+    cur = start_date
+    total_rows = 0
+    days_checked = 0
+    days_with_data = 0
+
+    while cur <= target_end:
+        if cur.weekday() < 5:
+            days_checked += 1
+            raw_oi = extract.extract_oi_changes(config, session=session, trade_date=cur)
+            if raw_oi:
+                df_oi = transform.transform_oi_change_records(raw_oi)
+                inserted = load.run_oi_changes(config, df_oi)
+                total_rows += inserted
+                days_with_data += 1
+                logger.info(f"  -> {cur.isoformat()}: upserted {inserted} OI change rows.")
+            if sleep_seconds > 0:
+                time.sleep(sleep_seconds)
+        cur += timedelta(days=1)
+
+    logger.info(
+        f"OI backfill finished: checked {days_checked} weekdays, "
+        f"{days_with_data} days with data, {total_rows} total rows upserted."
+    )
+    return total_rows
 
 
 def run_manual_historical(
     days: Optional[int] = None,
     symbols: Optional[str] = None,
-    mode: str = "upsert"
+    mode: str = "upsert",
+    oi_only: bool = False,
 ) -> int:
     """
     Executes a manual historical backfill for specified or all displayed symbols.
@@ -81,6 +126,12 @@ def run_manual_historical(
         logger.info(f"Starting manual historical backfill (days={days}, symbols={symbols}, mode={mode})")
         
         session = extract.get_authenticated_flow_session(config)
+
+        if oi_only:
+            oi_start = (date.today() - timedelta(days=days)) if days is not None else date(2026, 1, 1)
+            logger.info(f"Starting OI-only backfill from {oi_start} to {date.today()}...")
+            backfill_oi_changes(config, session=session, start_date=oi_start, end_date=date.today())
+            return 0
         
         if symbols:
             target_symbols = [
@@ -129,7 +180,12 @@ def run_manual_historical(
 
 def main() -> None:
     args = parse_args()
-    exit_code = run_manual_historical(days=args.days, symbols=args.symbols, mode=args.mode)
+    exit_code = run_manual_historical(
+        days=args.days,
+        symbols=args.symbols,
+        mode=args.mode,
+        oi_only=args.oi_only,
+    )
     sys.exit(exit_code)
 
 
